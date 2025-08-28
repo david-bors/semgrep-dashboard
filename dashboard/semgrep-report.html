@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Semgrep Scan Results</title>
+    <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+    <style>
+        .finding-card {
+            transition: all 0.3s ease;
+        }
+        .finding-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+        }
+    </style>
+</head>
+<body class="bg-gray-50">
+    <div class="min-h-screen">
+        <!-- Header -->
+        <header class="bg-white shadow-sm">
+            <div class="max-w-7xl mx-auto px-4 py-4 sm:px-6 lg:px-8">
+                <div class="flex justify-between items-center">
+                    <h1 class="text-2xl font-bold text-gray-900">Semgrep Scan Results</h1>
+                    <div class="flex items-center gap-4">
+                        <div class="text-sm text-gray-500">Generated on <span id="scan-date">Now</span></div>
+                    </div>
+                </div>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="max-w-7xl mx-auto px-4 py-6 sm:px-6 lg:px-8">
+            <!-- Stats / Severity Filters -->
+            <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6" id="severity-filters">
+                <div class="bg-white rounded-lg shadow p-4 cursor-pointer hover:bg-gray-50 filter-card" data-severity="all">
+                    <h3 class="text-sm font-medium text-gray-500">Total Findings</h3>
+                    <p class="text-2xl font-semibold" id="total-findings">0</p>
+                </div>
+                <div class="bg-red-50 rounded-lg shadow p-4 cursor-pointer hover:bg-red-100 filter-card" data-severity="high">
+                    <h3 class="text-sm font-medium text-red-600">High Severity</h3>
+                    <p class="text-2xl font-semibold text-red-600" id="high-findings">0</p>
+                </div>
+                <div class="bg-yellow-50 rounded-lg shadow p-4 cursor-pointer hover:bg-yellow-100 filter-card" data-severity="medium">
+                    <h3 class="text-sm font-medium text-yellow-600">Medium Severity</h3>
+                    <p class="text-2xl font-semibold text-yellow-600" id="medium-findings">0</p>
+                </div>
+                <div class="bg-blue-50 rounded-lg shadow p-4 cursor-pointer hover:bg-blue-100 filter-card" data-severity="low">
+                    <h3 class="text-sm font-medium text-blue-600">Low Severity</h3>
+                    <p class="text-2xl font-semibold text-blue-600" id="low-findings">0</p>
+                </div>
+            </div>
+
+             <!-- Name Filter -->
+            <div class="mb-6">
+                <label for="name-filter-input" class="block text-sm font-medium text-gray-700 mb-1">Filter by Name:</label>
+                <input type="text" id="name-filter-input" placeholder="e.g., insecure-randomness" class="shadow-sm focus:ring-blue-500 focus:border-blue-500 block w-full sm:text-sm border-gray-300 rounded-md p-2">
+            </div>
+
+
+            <!-- Results -->
+            <div id="findings-container" class="space-y-4">
+                <!-- Findings will be inserted here by JavaScript -->
+            </div>
+        </main>
+    </div>
+
+    <script>
+        let reportData = { results: [] };
+        let currentSeverityFilter = 'all';
+        let currentNameFilter = '';
+
+        // --- Moved escapeHtml function here ---
+        const escapeHtml = (unsafe) => {
+            if (typeof unsafe !== 'string') return unsafe; // Handle non-string types gracefully
+            return unsafe
+                 .replace(/&/g, "&amp;")
+                 .replace(/</g, "&lt;")
+                 .replace(/>/g, "&gt;")
+                 .replace(/"/g, "&quot;")
+                 .replace(/'/g, "&#039;");
+        };
+        // --- End of moved function ---
+
+        // Function to load results automatically
+        async function loadResultsFromDirectory() {
+            try {
+                // Fetch the list of result filenames from the PHP script on port 8081
+                const indexResponse = await fetch('http://localhost:8080/list_results.php');
+                if (!indexResponse.ok) {
+                    throw new Error(`HTTP error! status: ${indexResponse.status} - Could not fetch http://localhost:8080/list_results.php`);
+                }
+                const reportFiles = await indexResponse.json();
+
+                if (!Array.isArray(reportFiles)) {
+                     throw new Error('/list_results.php should return a JSON array of filenames.');
+                }
+
+                const fetchPromises = reportFiles.map(filename =>
+                    fetch(`results/${filename}`)
+                        .then(response => {
+                            if (!response.ok) {
+                                console.error(`Failed to load ${filename}: ${response.statusText}`);
+                                return null; // Skip failed files
+                            }
+                            return response.json();
+                        })
+                        .catch(error => {
+                            console.error(`Error fetching or parsing ${filename}:`, error);
+                            return null; // Skip files with errors
+                        })
+                );
+
+                const allReportData = await Promise.all(fetchPromises);
+                let aggregatedResults = [];
+
+                allReportData.forEach(rawData => {
+                    if (rawData && rawData.results) {
+                         const processedResults = rawData.results.map(finding => ({
+                            // Ensure title is derived correctly, handling potential undefined or null
+                            title: (finding.check_id || 'unknown-check').split('.').pop() || 'unknown-check',
+                            message: finding.extra.message || '(No message)',
+                            severity: finding.extra.metadata.impact || 'UNKNOWN',
+                            code: {
+                                path: finding.path || '(Unknown path)',
+                                line: (finding.start && finding.start.line) ? finding.start.line : 'N/A',
+                                content: finding.lines || finding.extra.lines || '(No code available)'
+                            }
+                        }));
+                        aggregatedResults = aggregatedResults.concat(processedResults);
+                    }
+                });
+
+                reportData.results = aggregatedResults;
+                applyFilters(); // Apply initial filters (all)
+                updateStats(reportData.results);
+                document.getElementById('scan-date').textContent = new Date().toLocaleString();
+                setupEventListeners();
+                updateActiveFilterStyles();
+
+
+            } catch (error) {
+                console.error('Error loading reports:', error);
+                const container = document.getElementById('findings-container');
+                container.innerHTML = `<div class="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative" role="alert">
+                    <strong class="font-bold">Error:</strong>
+                    <span class="block sm:inline"> Failed to load scan results. Check console for details. Ensure the PHP script /list_results.php is working and the results directory is correctly mounted and accessible.</span>
+                </div>`;
+                // Optionally clear stats or show error state
+                 document.getElementById('total-findings').textContent = 'ERR';
+                 document.getElementById('high-findings').textContent = 'ERR';
+                 document.getElementById('medium-findings').textContent = 'ERR';
+                 document.getElementById('low-findings').textContent = 'ERR';
+            }
+        }
+
+        function updateStats(findings) {
+            document.getElementById('total-findings').textContent = findings.length;
+            document.getElementById('high-findings').textContent = findings.filter(f => f.severity === 'HIGH').length;
+            document.getElementById('medium-findings').textContent = findings.filter(f => f.severity === 'MEDIUM').length;
+            document.getElementById('low-findings').textContent = findings.filter(f => f.severity === 'LOW').length;
+            // Note: Stats now show totals *before* filtering. Could update to show filtered count if desired.
+        }
+
+        function getSeverityColor(severity) {
+            switch(severity.toUpperCase()) {
+                case 'HIGH': return 'red';
+                case 'MEDIUM': return 'yellow';
+                case 'LOW': return 'blue';
+                default: return 'gray';
+            }
+        }
+
+        function displayFindings(findings) {
+            const container = document.getElementById('findings-container');
+            container.innerHTML = ''; // Clear previous findings
+
+             if (findings.length === 0) {
+                container.innerHTML = `<div class="text-center text-gray-500 py-4">No findings match the current filters.</div>`;
+                return;
+            }
+
+
+            findings.forEach((finding, index) => { // Added index for unique IDs
+                const severityColor = getSeverityColor(finding.severity);
+                const card = document.createElement('div');
+                // Added finding-card class for potential future styling/transitions
+                card.className = `finding-card bg-white rounded-lg shadow-sm p-6 mb-4 border-l-4 border-${severityColor}-500`;
+                const codeContainerId = `code-container-${index}`; // Unique ID for the code container
+
+                // Escape HTML characters in user-controlled content to prevent XSS
+                // ** NOTE: The definition of escapeHtml was moved outside this function **
+                /* const escapeHtml = (unsafe) => { // <-- REMOVED FROM HERE
+                    if (typeof unsafe !== 'string') return unsafe; // Handle non-string types gracefully
+                    return unsafe
+                         .replace(/&/g, "&amp;")
+                         .replace(/</g, "&lt;")
+                         .replace(/>/g, "&gt;")
+                         .replace(/"/g, "&quot;")
+                         .replace(/'/g, "&#039;");
+                }; */ // <-- REMOVED FROM HERE
+
+                card.innerHTML = `
+                    <div class="mb-4 flex justify-between items-start">
+                        <div>
+                            <h3 class="text-lg font-semibold mb-2">${escapeHtml(finding.title)}</h3>
+                            <p class="text-gray-600">${escapeHtml(finding.message)}</p>
+                        </div>
+                        <span class="px-2 py-1 text-xs font-medium rounded-full bg-${severityColor}-100 text-${severityColor}-800 whitespace-nowrap">
+                            ${escapeHtml(finding.severity)}
+                        </span>
+                    </div>
+
+                    <div class="bg-gray-100 rounded p-2 text-sm text-gray-600 mb-3 break-words">
+                        ${escapeHtml(finding.code.path)}:${escapeHtml(finding.code.line)}
+                    </div>
+
+                    <div id="${codeContainerId}" class="bg-gray-900 rounded-lg p-4 mb-3 overflow-x-auto">
+                         <button
+                            class="load-code-btn px-3 py-1 bg-blue-500 hover:bg-blue-600 text-white text-xs font-medium rounded focus:outline-none focus:ring-2 focus:ring-blue-400 focus:ring-offset-2 focus:ring-offset-gray-900 mr-2"
+                            data-path="${escapeHtml(finding.code.path)}"
+                            data-line="${escapeHtml(finding.code.line)}"
+                            data-target="${codeContainerId}"
+                         >
+                            Load Code
+                         </button>
+                         <button
+                            class="validate-btn px-3 py-1 bg-green-500 hover:bg-green-600 text-white text-xs font-medium rounded focus:outline-none focus:ring-2 focus:ring-green-400 focus:ring-offset-2 focus:ring-offset-gray-900"
+                            data-path="${escapeHtml(finding.code.path)}"
+                            data-line="${escapeHtml(finding.code.line)}"
+                            data-target="validate-result-${index}"
+                         >
+                             Validate with AI
+                         </button>
+                         <div class="code-content hidden mt-2"></div>
+                    </div>
+
+                    <div id="validate-result-${index}" class="mt-2 text-sm text-gray-700"></div>
+                `;
+
+                container.appendChild(card);
+            });
+
+            // Add event listeners for the new buttons *after* they are added to the DOM
+            addCodeButtonListeners();
+            addValidateButtonListeners();
+        }
+
+        // Function to add listeners specifically to code buttons
+        function addCodeButtonListeners() {
+            document.querySelectorAll('.load-code-btn').forEach(button => {
+                // Remove existing listener to prevent duplicates if called multiple times
+                button.replaceWith(button.cloneNode(true));
+            });
+            // Add new listener to the fresh buttons
+            document.querySelectorAll('.load-code-btn').forEach(button => {
+                 button.addEventListener('click', handleLoadCodeClick);
+            });
+        }
+
+        // Function to add listeners specifically to validate buttons
+        function addValidateButtonListeners() {
+            document.querySelectorAll('.validate-btn').forEach(button => {
+                // Remove existing listener to prevent duplicates if called multiple times
+                button.replaceWith(button.cloneNode(true));
+            });
+             // Add new listener to the fresh buttons
+            document.querySelectorAll('.validate-btn').forEach(button => {
+                 button.addEventListener('click', handleValidateClick);
+            });
+        }
+
+        async function handleLoadCodeClick(event) {
+            const button = event.target;
+            const path = button.dataset.path;
+            const lineStr = button.dataset.line;
+            const targetContainerId = button.dataset.target;
+            const codeContainer = document.getElementById(targetContainerId);
+            const codeContentDiv = codeContainer.querySelector('.code-content');
+
+            if (!path || !lineStr || !codeContainer || !codeContentDiv) {
+                console.error('Missing data attributes or target element for loading code.');
+                if (codeContainer) codeContainer.innerHTML = '<p class="text-red-400 text-sm">Error: Could not load code (missing data).</p>';
+                return;
+            }
+
+            // Attempt to parse line number
+            const line = parseInt(lineStr, 10);
+            if (isNaN(line)) {
+                 console.error(`Invalid line number: ${lineStr}`);
+                 if (codeContainer) codeContainer.innerHTML = `<p class="text-red-400 text-sm">Error: Invalid line number (${escapeHtml(lineStr)}).</p>`;
+                 return;
+            }
+
+            button.disabled = true;
+            button.textContent = 'Loading...';
+
+            try {
+                // Endpoint URL now targets port 8081
+                const apiUrl = 'http://localhost:8081/getCode';
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        // Add any other necessary headers, like CSRF tokens if applicable
+                    },
+                    body: JSON.stringify({
+                        path: path,
+                        line_number: line
+                    })
+                });
+
+                if (!response.ok) {
+                    const errorText = await response.text();
+                    throw new Error(`Failed to fetch code (${response.status}): ${errorText || 'Server error'}`);
+                }
+
+                const codeData = await response.json(); // NEW: Parse as JSON
+
+                // Display the fetched code from the Context field, highlighting the relevant line
+                const codeLines = escapeHtml(codeData.context).split('\n'); // NEW: Correct split argument
+                const lineToHighlight = codeData.lineNumberInContext; // 1-based index from backend
+
+                if (lineToHighlight > 0 && lineToHighlight <= codeLines.length) {
+                    // Add highlighting class to the specific line (adjust index to be 0-based)
+                    codeLines[lineToHighlight - 1] = `<span class="bg-gray-700 block -mx-4 px-4 border-l-4 border-blue-400">${codeLines[lineToHighlight - 1]}</span>`;
+                }
+
+                // codeContentDiv.innerHTML = `<pre class="text-sm text-gray-100">${escapeHtml(codeData.context)}</pre>`; // OLD: Use Context field
+                codeContentDiv.innerHTML = `<pre class="text-sm text-gray-100">${codeLines.join('\n')}</pre>`; // NEW: With highlighted line
+                codeContentDiv.classList.remove('hidden');
+                button.remove(); // Remove the button after successfully loading the code
+
+            } catch (error) {
+                console.error('Error loading code:', error);
+                codeContentDiv.innerHTML = `<p class="text-red-400 text-sm">Error: ${escapeHtml(error.message)}</p>`;
+                codeContentDiv.classList.remove('hidden');
+                button.textContent = 'Retry Load'; // Allow retry
+                button.disabled = false;
+            }
+        }
+
+        // --- New function to handle Validate button clicks ---
+        async function handleValidateClick(event) {
+            const button = event.target;
+            const path = button.dataset.path;
+            const lineStr = button.dataset.line;
+            const targetContainerId = button.dataset.target;
+            const resultContainer = document.getElementById(targetContainerId);
+
+             if (!path || !lineStr || !resultContainer) {
+                console.error('Missing data attributes or target element for validation.');
+                if (resultContainer) resultContainer.innerHTML = '<p class="text-red-500">Error: Could not validate (missing data).</p>';
+                return;
+            }
+
+             // Attempt to parse line number
+            const line = parseInt(lineStr, 10);
+            if (isNaN(line)) {
+                 console.error(`Invalid line number for validation: ${lineStr}`);
+                 if (resultContainer) resultContainer.innerHTML = `<p class="text-red-500">Error: Invalid line number (${escapeHtml(lineStr)}).</p>`;
+                 return;
+            }
+
+            button.disabled = true;
+            button.textContent = 'Validating...';
+            resultContainer.innerHTML = '<p class="text-gray-500"><i>AI analysis in progress...</i></p>'; // Initial feedback
+
+            try {
+                // Endpoint URL targets the backend on port 8081
+                const apiUrl = 'http://localhost:8081/validate';
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        path: path,
+                        line_number: line
+                    })
+                });
+
+                 const responseText = await response.text(); // Read raw text first
+
+                 if (!response.ok) {
+                     // Attempt to parse potential error message from backend, fallback to default
+                     let errorMessage = `Failed to validate (${response.status})`;
+                     try {
+                         // Check if the backend sent a more specific text error
+                         if (responseText) {
+                             errorMessage += `: ${responseText}`;
+                         }
+                     } catch (e) { /* Ignore if parsing fails */ }
+                     throw new Error(errorMessage);
+                 }
+
+                 // Display the raw response from the backend
+                 // Example response might look like: "Received path: ... \nResponse: YES,NO"
+                 // We can display the part after "Response: " or the whole text. Let's display the relevant part.
+                 const resultPrefix = "Response: ";
+                 let displayResult = responseText; // Default to full text
+                 const resultIndex = responseText.indexOf(resultPrefix);
+                 if (resultIndex !== -1) {
+                     displayResult = responseText.substring(resultIndex + resultPrefix.length).trim();
+                 }
+
+                 // Basic styling based on YES/NO answers
+                 let resultStyle = "text-gray-700";
+                 if (displayResult.startsWith("YES")) {
+                     resultStyle = "text-red-600 font-semibold"; // Highlight potential vulnerability
+                 } else if (displayResult.startsWith("NO")) {
+                      resultStyle = "text-green-600 font-semibold";
+                 }
+
+                 resultContainer.innerHTML = `<p class="${resultStyle}">AI Analysis: ${escapeHtml(displayResult)}</p>`;
+                 button.textContent = 'Validated'; // Indicate completion
+                 // Optionally re-enable after a delay or keep disabled: button.disabled = false;
+
+            } catch (error) {
+                console.error('Error validating finding:', error);
+                 resultContainer.innerHTML = `<p class="text-red-500">Validation Error: ${escapeHtml(error.message)}</p>`;
+                 button.textContent = 'Retry Validate'; // Allow retry
+                 button.disabled = false;
+            }
+        }
+        // --- End of new function ---
+
+        function applyFilters() {
+            let findings = reportData.results;
+            const nameQuery = document.getElementById('name-filter-input').value.trim().toLowerCase();
+            currentNameFilter = nameQuery; // Store current name filter value
+
+            // Filter by severity
+            if (currentSeverityFilter !== 'all') {
+                findings = findings.filter(f => f.severity.toUpperCase() === currentSeverityFilter.toUpperCase());
+            }
+
+            // Filter by name (title)
+            if (nameQuery) {
+                findings = findings.filter(f => f.title.toLowerCase().includes(nameQuery));
+            }
+
+            displayFindings(findings);
+            updateActiveFilterStyles();
+        }
+
+        function updateActiveFilterStyles() {
+            // Update visual feedback for active severity filter
+            document.querySelectorAll('#severity-filters .filter-card').forEach(card => {
+                card.classList.remove('ring-2', 'ring-blue-500', 'ring-offset-2'); // Use Tailwind classes for ring
+                 if (card.dataset.severity === currentSeverityFilter) {
+                    card.classList.add('ring-2', 'ring-blue-500', 'ring-offset-2');
+                }
+            });
+            // No specific style needed for the text input, its value is the indicator
+        }
+
+
+        function setupEventListeners() {
+             // Severity filter clicks
+            document.querySelectorAll('#severity-filters .filter-card').forEach(card => {
+                card.addEventListener('click', () => {
+                    currentSeverityFilter = card.dataset.severity;
+                    applyFilters();
+                });
+            });
+
+            // Name filter input
+            const nameInput = document.getElementById('name-filter-input');
+            nameInput.addEventListener('input', () => {
+                // Debounce input slightly to avoid filtering on every keystroke if desired
+                // setTimeout(applyFilters, 200); // Optional debounce
+                applyFilters(); // Apply immediately on input for now
+            });
+        }
+
+        // Load results when the page is ready
+        document.addEventListener('DOMContentLoaded', loadResultsFromDirectory);
+    </script>
+</body>
+</html>

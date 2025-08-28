@@ -1,0 +1,23 @@
+version: '3.8'
+
+services:
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    ports:
+      - "8080:80"
+    volumes:
+      - ./dashboard/results:/var/www/html/results:ro
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      - OPENAI_API_KEY=dummy
+      - ANTHROPIC_API_KEY=dummy
+    volumes:
+      - ./saved_plugins:/saved_plugins
+    ports:
+      - "8081:8081"
